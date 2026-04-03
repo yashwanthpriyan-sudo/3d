@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>DEPTH·SCAN — Real-Time 3D Scanner</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Orbitron:wght@400;700;900&display=swap');
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --cyan: #00f5ff;
+    --magenta: #ff006e;
+    --dark: #020408;
+    --panel: #060d14;
+    --border: rgba(0,245,255,0.2);
+    --glow: 0 0 20px rgba(0,245,255,0.4);
+    --font-mono: 'Share Tech Mono', monospace;
+    --font-display: 'Orbitron', sans-serif;
+  }
+
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--dark);
+    color: var(--cyan);
+    font-family: var(--font-mono);
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* Scanline overlay */
+  body::before {
+    content: '';
+    position: fixed; inset: 0;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,245,255,0.015) 2px,
+      rgba(0,245,255,0.015) 4px
+    );
+    pointer-events: none;
+    z-index: 1000;
+  }
+
+  /* Noise grain */
+  body::after {
+    content: '';
+    position: fixed; inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+    opacity: 0.3;
+    pointer-events: none;
+    z-index: 999;
+  }
+
+  #app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  /* ─── HEADER ─── */
+  #header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 20px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(0,20,30,0.8);
+    backdrop-filter: blur(10px);
+    z-index: 10;
+  }
+
+  #logo {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(14px, 3vw, 20px);
+    letter-spacing: 4px;
+    color: var(--cyan);
+    text-shadow: var(--glow);
+  }
+  #logo span { color: var(--magenta); }
+
+  #status-bar {
+    display: flex;
+    gap: 16px;
+    font-size: 10px;
+    letter-spacing: 2px;
+  }
+  .stat { display: flex; flex-direction: column; align-items: center; }
+  .stat-label { color: rgba(0,245,255,0.4); font-size: 8px; margin-bottom: 2px; }
+  .stat-value { color: var(--cyan); font-size: 11px; }
+  #fps-val { color: #00ff88; }
+  #status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: #333;
+    box-shadow: none;
+    transition: all 0.3s;
+    align-self: center;
+  }
+  #status-dot.active {
+    background: #00ff88;
+    box-shadow: 0 0 10px #00ff88;
+    animation: pulse 1.5s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  /* ─── MAIN PANELS ─── */
+  #main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    overflow: hidden;
+    position: relative;
+  }
+
+  @media (max-width: 700px) {
+    #main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+  }
+
+  .panel {
+    position: relative;
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .panel + .panel {
+    border-left: 1px solid var(--border);
+  }
+  @media (max-width: 700px) {
+    .panel + .panel {
+      border-left: none;
+      border-top: 1px solid var(--border);
+    }
+  }
+
+  .panel-label {
+    position: absolute;
+    top: 10px; left: 12px;
+    font-size: 9px;
+    letter-spacing: 3px;
+    color: rgba(0,245,255,0.5);
+    z-index: 5;
+  }
+  .panel-label b { color: var(--cyan); font-weight: normal; }
+
+  /* Corner decorations */
+  .panel::before, .panel::after {
+    content: '';
+    position: absolute;
+    width: 16px; height: 16px;
+    border-color: var(--cyan);
+    border-style: solid;
+    opacity: 0.5;
+    z-index: 5;
+  }
+  .panel::before { top: 4px; left: 4px; border-width: 1px 0 0 1px; }
+  .panel::after  { bottom: 4px; right: 4px; border-width: 0 1px 1px 0; }
+
+  /* ─── CAMERA PANEL ─── */
+  #cam-container {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #video {
+    width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1); /* mirror */
+    display: block;
+  }
+  #canvas-depth {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    opacity: 0;
+    mix-blend-mode: screen;
+    transition: opacity 0.3s;
+    pointer-events: none;
+  }
+  #canvas-depth.show { opacity: 0.35; }
+
+  /* Scan reticle */
+  #reticle {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 120px; height: 120px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.5s;
+  }
+  #reticle.show { opacity: 1; }
+  #reticle::before, #reticle::after {
+    content: '';
+    position: absolute;
+    border: 1px solid var(--cyan);
+    opacity: 0.7;
+    animation: reticle-spin 8s linear infinite;
+  }
+  #reticle::before {
+    inset: 0; border-radius: 2px;
+    box-shadow: 0 0 10px rgba(0,245,255,0.3);
+  }
+  #reticle::after {
+    inset: 20px; border-radius: 50%;
+    animation-direction: reverse;
+    animation-duration: 5s;
+  }
+  @keyframes reticle-spin {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+  }
+
+  /* Camera placeholder */
+  #cam-placeholder {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 12px;
+    color: rgba(0,245,255,0.3);
+    font-size: 12px;
+    letter-spacing: 2px;
+    text-align: center;
+  }
+  #cam-placeholder svg { width: 48px; height: 48px; opacity: 0.3; }
+
+  /* ─── 3D PANEL ─── */
+  #three-canvas {
+    position: absolute; inset: 0;
+    width: 100% !important;
+    height: 100% !important;
+  }
+
+  #model-placeholder {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 10px;
+    color: rgba(0,245,255,0.2);
+    font-size: 11px;
+    letter-spacing: 2px;
+    text-align: center;
+  }
+
+  /* Loading bar */
+  #loading-bar {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    height: 2px;
+    background: rgba(0,245,255,0.1);
+    display: none;
+  }
+  #loading-bar.show { display: block; }
+  #loading-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--cyan), var(--magenta));
+    transition: width 0.1s;
+    box-shadow: 0 0 8px var(--cyan);
+  }
+
+  /* ─── CONTROLS ─── */
+  #controls {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--border);
+    background: rgba(0,20,30,0.9);
+    backdrop-filter: blur(10px);
+    flex-wrap: wrap;
+  }
+
+  .btn {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 2px;
+    padding: 8px 18px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--cyan);
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+    transition: all 0.2s;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .btn::before {
+    content: '';
+    position: absolute; inset: 0;
+    background: var(--cyan);
+    opacity: 0;
+    transition: opacity 0.2s;
+  }
+  .btn:hover::before { opacity: 0.08; }
+  .btn:hover { border-color: var(--cyan); box-shadow: var(--glow); }
+  .btn:active { transform: scale(0.97); }
+
+  .btn-primary {
+    border-color: var(--cyan);
+    color: var(--dark);
+    background: var(--cyan);
+    font-weight: bold;
+    box-shadow: var(--glow);
+  }
+  .btn-primary::before { background: #fff; }
+  .btn-primary:hover { box-shadow: 0 0 30px rgba(0,245,255,0.6); }
+
+  .btn-danger {
+    border-color: var(--magenta);
+    color: var(--magenta);
+    background: transparent;
+  }
+  .btn-danger:hover { box-shadow: 0 0 20px rgba(255,0,110,0.4); border-color: var(--magenta); }
+
+  .btn-toggle { min-width: 80px; }
+  .btn-toggle.active {
+    background: rgba(0,245,255,0.1);
+    border-color: var(--cyan);
+    box-shadow: var(--glow);
+  }
+
+  .ctrl-sep {
+    width: 1px; height: 24px;
+    background: var(--border);
+  }
+
+  /* ─── INFO OVERLAY ─── */
+  #info-panel {
+    position: absolute;
+    bottom: 10px; left: 12px;
+    font-size: 9px;
+    letter-spacing: 1.5px;
+    color: rgba(0,245,255,0.4);
+    line-height: 1.8;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  /* ─── TOAST ─── */
+  #toast {
+    position: fixed;
+    top: 60px; left: 50%;
+    transform: translateX(-50%) translateY(-20px);
+    background: rgba(0,20,30,0.95);
+    border: 1px solid var(--cyan);
+    color: var(--cyan);
+    font-size: 11px;
+    letter-spacing: 2px;
+    padding: 8px 20px;
+    opacity: 0;
+    transition: all 0.3s;
+    z-index: 2000;
+    pointer-events: none;
+    box-shadow: var(--glow);
+    white-space: nowrap;
+  }
+  #toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* ─── MODEL CONTROLS HINT ─── */
+  #hint {
+    position: absolute;
+    bottom: 10px; right: 12px;
+    font-size: 8px;
+    letter-spacing: 1.5px;
+    color: rgba(0,245,255,0.3);
+    text-align: right;
+    pointer-events: none;
+    z-index: 5;
+    line-height: 1.8;
+  }
+
+  /* ─── DEPTH OVERLAY TOGGLE ─── */
+  #depth-label {
+    position: absolute;
+    bottom: 10px; left: 12px;
+    font-size: 9px;
+    letter-spacing: 2px;
+    color: rgba(0,245,255,0.4);
+    z-index: 5;
+  }
+
+  /* Animated border on active scan */
+  @keyframes border-flow {
+    0%   { border-color: var(--cyan); box-shadow: inset 0 0 20px rgba(0,245,255,0.05); }
+    50%  { border-color: var(--magenta); box-shadow: inset 0 0 20px rgba(255,0,110,0.05); }
+    100% { border-color: var(--cyan); box-shadow: inset 0 0 20px rgba(0,245,255,0.05); }
+  }
+  .panel.scanning {
+    animation: border-flow 3s ease infinite;
+    border: 1px solid transparent;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- HEADER -->
+  <header id="header">
+    <div id="logo">DEPTH<span>·</span>SCAN</div>
+    <div id="status-bar">
+      <div class="stat">
+        <span class="stat-label">FPS</span>
+        <span class="stat-value" id="fps-val">--</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">VERTS</span>
+        <span class="stat-value" id="vert-val">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">MODE</span>
+        <span class="stat-value" id="mode-val">IDLE</span>
+      </div>
+      <div id="status-dot"></div>
+    </div>
+  </header>
+
+  <!-- MAIN -->
+  <div id="main">
+
+    <!-- LEFT: Camera -->
+    <div class="panel" id="panel-cam">
+      <div class="panel-label"><b>INPUT</b> · CAMERA FEED</div>
+      <div id="cam-container">
+        <div id="cam-placeholder">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+            <circle cx="12" cy="13" r="4"/>
+          </svg>
+          <span>PRESS START SCAN</span>
+          <span style="font-size:9px;opacity:0.5">TO ACTIVATE CAMERA</span>
+        </div>
+        <video id="video" autoplay playsinline muted style="display:none"></video>
+        <canvas id="canvas-depth"></canvas>
+        <div id="reticle"></div>
+      </div>
+      <div id="depth-label" style="display:none">DEPTH OVERLAY</div>
+      <div id="loading-bar"><div id="loading-fill"></div></div>
+    </div>
+
+    <!-- RIGHT: 3D View -->
+    <div class="panel" id="panel-3d">
+      <div class="panel-label"><b>OUTPUT</b> · 3D RECONSTRUCTION</div>
+      <canvas id="three-canvas"></canvas>
+      <div id="model-placeholder">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.5" opacity="0.3">
+          <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
+        </svg>
+        <span style="opacity:0.4">AWAITING DEPTH DATA</span>
+      </div>
+      <div id="hint">DRAG · ROTATE<br>SCROLL · ZOOM<br>TOUCH · GESTURE</div>
+    </div>
+
+  </div>
+
+  <!-- CONTROLS -->
+  <div id="controls">
+    <button class="btn btn-primary" id="btn-start">▶ START SCAN</button>
+    <button class="btn btn-danger" id="btn-stop" style="display:none">■ STOP</button>
+    <div class="ctrl-sep"></div>
+    <button class="btn btn-toggle" id="btn-wire">WIREFRAME</button>
+    <button class="btn btn-toggle" id="btn-depth-ov">DEPTH OV.</button>
+    <div class="ctrl-sep"></div>
+    <button class="btn" id="btn-reset">⟳ RESET VIEW</button>
+    <button class="btn" id="btn-save">⬇ SAVE OBJ</button>
+  </div>
+
+</div>
+
+<!-- TOAST -->
+<div id="toast"></div>
+
+<!-- SCRIPTS -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ═══════════════════════════════════════════════════════
+//  DEPTH·SCAN — Real-Time 2D→3D Scanner
+//  Uses CPU-based depth estimation (no heavy model download)
+//  Combines: luminance depth, edge detection, smoothing
+// ═══════════════════════════════════════════════════════
+
+const $ = id => document.getElementById(id);
+
+// ─── STATE ───────────────────────────────────────────────
+const state = {
+  scanning: false,
+  wireframe: false,
+  depthOverlay: false,
+  stream: null,
+  animFrame: null,
+  lastTime: 0,
+  frameCount: 0,
+  fpsTime: 0,
+  meshGeometry: null,
+};
+
+// ─── DOM REFS ─────────────────────────────────────────────
+const video       = $('video');
+const canvasDepth = $('canvas-depth');
+const ctxDepth    = canvasDepth.getContext('2d');
+const threeCanvas = $('three-canvas');
+
+// ─── THREE.JS SETUP ───────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.shadowMap.enabled = true;
+
+const scene  = new THREE.Scene();
+scene.fog    = new THREE.Fog(0x000408, 3, 12);
+const camera3d = new THREE.PerspectiveCamera(60, 1, 0.01, 100);
+camera3d.position.set(0, 0, 2.5);
+
+// Lighting
+const ambientLight = new THREE.AmbientLight(0x00f5ff, 0.3);
+scene.add(ambientLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(2, 3, 2);
+scene.add(dirLight);
+const pointLight1 = new THREE.PointLight(0x00f5ff, 1.5, 5);
+pointLight1.position.set(-1.5, 1, 1);
+scene.add(pointLight1);
+const pointLight2 = new THREE.PointLight(0xff006e, 0.8, 5);
+pointLight2.position.set(1.5, -1, 1);
+scene.add(pointLight2);
+
+// Grid helper (background)
+const gridHelper = new THREE.GridHelper(6, 20, 0x00f5ff, 0x041520);
+gridHelper.material.opacity = 0.2;
+gridHelper.material.transparent = true;
+gridHelper.rotation.x = Math.PI / 2;
+gridHelper.position.z = -0.5;
+scene.add(gridHelper);
+
+// ─── MESH SETUP ───────────────────────────────────────────
+const GRID_W = 80, GRID_H = 60; // reduced resolution for performance
+let depthMesh = null;
+let meshMaterial = null;
+
+function createMesh() {
+  if (depthMesh) scene.remove(depthMesh);
+
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(GRID_W * GRID_H * 3);
+  const colors    = new Float32Array(GRID_W * GRID_H * 3);
+  const uvs       = new Float32Array(GRID_W * GRID_H * 2);
+
+  // Build grid indices
+  const indices = [];
+  for (let y = 0; y < GRID_H - 1; y++) {
+    for (let x = 0; x < GRID_W - 1; x++) {
+      const i = y * GRID_W + x;
+      indices.push(i, i + 1, i + GRID_W);
+      indices.push(i + 1, i + GRID_W + 1, i + GRID_W);
+    }
+  }
+
+  geo.setIndex(indices);
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color',    new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('uv',       new THREE.BufferAttribute(uvs, 2));
+  geo.computeVertexNormals();
+
+  meshMaterial = new THREE.MeshPhongMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    wireframe: state.wireframe,
+    shininess: 60,
+    specular: new THREE.Color(0x00f5ff),
+  });
+
+  depthMesh = new THREE.Mesh(geo, meshMaterial);
+  scene.add(depthMesh);
+  $('vert-val').textContent = (GRID_W * GRID_H).toLocaleString();
+}
+createMesh();
+
+// ─── ORBIT CONTROLS (manual implementation) ───────────────
+const orbitState = { dragging: false, lastX: 0, lastY: 0, rotX: 0, rotY: 0, zoom: 2.5 };
+
+threeCanvas.addEventListener('mousedown',  e => { orbitState.dragging = true; orbitState.lastX = e.clientX; orbitState.lastY = e.clientY; });
+threeCanvas.addEventListener('mouseup',    () => orbitState.dragging = false);
+threeCanvas.addEventListener('mouseleave', () => orbitState.dragging = false);
+threeCanvas.addEventListener('mousemove',  e => {
+  if (!orbitState.dragging) return;
+  orbitState.rotY += (e.clientX - orbitState.lastX) * 0.008;
+  orbitState.rotX += (e.clientY - orbitState.lastY) * 0.008;
+  orbitState.rotX = Math.max(-1.2, Math.min(1.2, orbitState.rotX));
+  orbitState.lastX = e.clientX; orbitState.lastY = e.clientY;
+});
+threeCanvas.addEventListener('wheel', e => {
+  orbitState.zoom = Math.max(0.8, Math.min(6, orbitState.zoom + e.deltaY * 0.005));
+}, { passive: true });
+
+// Touch support
+let touch0, touch1;
+threeCanvas.addEventListener('touchstart', e => {
+  if (e.touches.length === 1) {
+    orbitState.dragging = true;
+    orbitState.lastX = e.touches[0].clientX;
+    orbitState.lastY = e.touches[0].clientY;
+  } else if (e.touches.length === 2) {
+    orbitState.dragging = false;
+    touch0 = e.touches[0];
+    touch1 = e.touches[1];
+  }
+}, { passive: true });
+threeCanvas.addEventListener('touchend', () => { orbitState.dragging = false; touch0 = touch1 = null; }, { passive: true });
+threeCanvas.addEventListener('touchmove', e => {
+  if (e.touches.length === 1 && orbitState.dragging) {
+    orbitState.rotY += (e.touches[0].clientX - orbitState.lastX) * 0.01;
+    orbitState.rotX += (e.touches[0].clientY - orbitState.lastY) * 0.01;
+    orbitState.rotX = Math.max(-1.2, Math.min(1.2, orbitState.rotX));
+    orbitState.lastX = e.touches[0].clientX;
+    orbitState.lastY = e.touches[0].clientY;
+  } else if (e.touches.length === 2 && touch0 && touch1) {
+    const prevDist = Math.hypot(touch0.clientX - touch1.clientX, touch0.clientY - touch1.clientY);
+    const newDist  = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    orbitState.zoom = Math.max(0.8, Math.min(6, orbitState.zoom - (newDist - prevDist) * 0.01));
+    touch0 = e.touches[0]; touch1 = e.touches[1];
+  }
+}, { passive: true });
+
+function updateCamera() {
+  const x = orbitState.zoom * Math.sin(orbitState.rotY) * Math.cos(orbitState.rotX);
+  const y = orbitState.zoom * Math.sin(orbitState.rotX);
+  const z = orbitState.zoom * Math.cos(orbitState.rotY) * Math.cos(orbitState.rotX);
+  camera3d.position.set(x, y, z);
+  camera3d.lookAt(0, 0, 0);
+}
+
+// ─── PROCESSING CANVAS (hidden) ───────────────────────────
+const procCanvas = document.createElement('canvas');
+procCanvas.width  = GRID_W;
+procCanvas.height = GRID_H;
+const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+
+// Smoothing buffer
+let prevDepth = new Float32Array(GRID_W * GRID_H);
+let smoothDepth = new Float32Array(GRID_W * GRID_H);
+
+// ─── DEPTH ESTIMATION ─────────────────────────────────────
+// CPU-based hybrid approach:
+//  1. Luminance-based depth (bright = closer in many scenarios)
+//  2. Edge detection (Sobel) — edges hint at object boundaries
+//  3. Temporal smoothing to reduce jitter
+//  4. Optional center-weighted bias for foreground objects
+
+function estimateDepth(imageData) {
+  const d = imageData.data;
+  const w = imageData.width;
+  const h = imageData.height;
+  const rawDepth = new Float32Array(w * h);
+
+  // 1. Luminance + saturation depth
+  for (let i = 0; i < w * h; i++) {
+    const r = d[i*4]   / 255;
+    const g = d[i*4+1] / 255;
+    const b = d[i*4+2] / 255;
+    const lum = 0.299*r + 0.587*g + 0.114*b;
+
+    // Saturation boost — colorful objects often in foreground
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const sat  = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+    rawDepth[i] = lum * 0.7 + sat * 0.3;
+  }
+
+  // 2. Sobel edge detection
+  const edges = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y*w + x;
+      const gx = (
+        -rawDepth[(y-1)*w+(x-1)] + rawDepth[(y-1)*w+(x+1)]
+        - 2*rawDepth[y*w+(x-1)] + 2*rawDepth[y*w+(x+1)]
+        - rawDepth[(y+1)*w+(x-1)] + rawDepth[(y+1)*w+(x+1)]
+      );
+      const gy = (
+        -rawDepth[(y-1)*w+(x-1)] - 2*rawDepth[(y-1)*w+x] - rawDepth[(y-1)*w+(x+1)]
+        + rawDepth[(y+1)*w+(x-1)] + 2*rawDepth[(y+1)*w+x] + rawDepth[(y+1)*w+(x+1)]
+      );
+      edges[idx] = Math.sqrt(gx*gx + gy*gy);
+    }
+  }
+
+  // Normalize edges
+  let maxEdge = 0;
+  for (let i = 0; i < edges.length; i++) if (edges[i] > maxEdge) maxEdge = edges[i];
+  if (maxEdge > 0) for (let i = 0; i < edges.length; i++) edges[i] /= maxEdge;
+
+  // 3. Combine: depth + edge-guided sharpening
+  const combined = new Float32Array(w * h);
+  const cx = w / 2, cy = h / 2;
+  const maxDist = Math.sqrt(cx*cx + cy*cy);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y*w + x;
+      // Center weight — objects in center assumed closer
+      const distToCenter = Math.sqrt((x-cx)**2 + (y-cy)**2) / maxDist;
+      const centerBias = 1 - distToCenter * 0.3;
+      combined[idx] = rawDepth[idx] * centerBias + edges[idx] * 0.15;
+    }
+  }
+
+  // 4. Temporal smoothing (LERP with previous frame)
+  const alpha = 0.35; // lower = smoother but laggier
+  for (let i = 0; i < w * h; i++) {
+    smoothDepth[i] = prevDepth[i] * (1 - alpha) + combined[i] * alpha;
+  }
+  prevDepth.set(smoothDepth);
+
+  // 5. Normalize final
+  let minD = Infinity, maxD = -Infinity;
+  for (let i = 0; i < smoothDepth.length; i++) {
+    if (smoothDepth[i] < minD) minD = smoothDepth[i];
+    if (smoothDepth[i] > maxD) maxD = smoothDepth[i];
+  }
+  const range = maxD - minD || 1;
+  const normalized = new Float32Array(w * h);
+  for (let i = 0; i < smoothDepth.length; i++) {
+    normalized[i] = (smoothDepth[i] - minD) / range;
+  }
+
+  return { depth: normalized, edges };
+}
+
+// ─── MESH UPDATE ──────────────────────────────────────────
+function updateMesh(depthData, edgeData) {
+  if (!depthMesh) return;
+  const positions = depthMesh.geometry.attributes.position.array;
+  const colors    = depthMesh.geometry.attributes.color.array;
+  const uvs       = depthMesh.geometry.attributes.uv.array;
+
+  const aspectW = GRID_W / GRID_H;
+  const depthScale = 0.7; // how deep the mesh extrudes
+
+  for (let y = 0; y < GRID_H; y++) {
+    for (let x = 0; x < GRID_W; x++) {
+      const i   = y * GRID_W + x;
+      const idx = i * 3;
+
+      const nx = (x / (GRID_W - 1) - 0.5) * 2 * aspectW;
+      const ny = (y / (GRID_H - 1) - 0.5) * -2;
+      const d  = depthData[i];
+
+      // Spatial 3D coords
+      positions[idx]   = nx;
+      positions[idx+1] = ny;
+      positions[idx+2] = d * depthScale - depthScale * 0.5;
+
+      // Color: thermal / false-color palette based on depth
+      const t = d;
+      let cr, cg, cb;
+      if (t < 0.25) {
+        // Deep blue → cyan
+        cr = 0; cg = t * 4; cb = 1;
+      } else if (t < 0.5) {
+        // Cyan → green
+        cr = 0; cg = 1; cb = 1 - (t - 0.25) * 4;
+      } else if (t < 0.75) {
+        // Green → yellow
+        cr = (t - 0.5) * 4; cg = 1; cb = 0;
+      } else {
+        // Yellow → red/magenta
+        cr = 1; cg = 1 - (t - 0.75) * 4; cb = (t - 0.75) * 2;
+      }
+
+      // Edge enhancement — brighten edges
+      const edge = edgeData ? edgeData[i] : 0;
+      colors[idx]   = Math.min(1, cr + edge * 0.3);
+      colors[idx+1] = Math.min(1, cg + edge * 0.1);
+      colors[idx+2] = Math.min(1, cb + edge * 0.3);
+
+      uvs[i * 2]     = x / (GRID_W - 1);
+      uvs[i * 2 + 1] = y / (GRID_H - 1);
+    }
+  }
+
+  depthMesh.geometry.attributes.position.needsUpdate = true;
+  depthMesh.geometry.attributes.color.needsUpdate    = true;
+  depthMesh.geometry.attributes.uv.needsUpdate       = true;
+  depthMesh.geometry.computeVertexNormals();
+}
+
+// ─── DEPTH OVERLAY CANVAS ─────────────────────────────────
+function drawDepthOverlay(depthData) {
+  const w = canvasDepth.width;
+  const h = canvasDepth.height;
+  const imgData = ctxDepth.createImageData(GRID_W, GRID_H);
+
+  for (let i = 0; i < GRID_W * GRID_H; i++) {
+    const d = depthData[i];
+    const t = d;
+    let r, g, b;
+    if (t < 0.33) { r = 0; g = Math.floor(t * 3 * 255); b = 255; }
+    else if (t < 0.66) { r = Math.floor((t-0.33)*3*255); g = 255; b = Math.floor((1-(t-0.33)*3)*255); }
+    else { r = 255; g = Math.floor((1-(t-0.66)*3)*255); b = 0; }
+    imgData.data[i*4]   = r;
+    imgData.data[i*4+1] = g;
+    imgData.data[i*4+2] = b;
+    imgData.data[i*4+3] = 200;
+  }
+
+  ctxDepth.putImageData(imgData, 0, 0);
+}
+
+// ─── MAIN FRAME LOOP ─────────────────────────────────────
+let frameSkip = 0;
+
+function processFrame(timestamp) {
+  if (!state.scanning) return;
+  state.animFrame = requestAnimationFrame(processFrame);
+
+  // FPS throttle: process depth every N frames for performance
+  frameSkip = (frameSkip + 1) % 2; // process every 2 render frames
+  const shouldProcess = (frameSkip === 0);
+
+  // FPS counter
+  state.frameCount++;
+  if (timestamp - state.fpsTime > 500) {
+    const fps = Math.round(state.frameCount / ((timestamp - state.fpsTime) / 1000));
+    $('fps-val').textContent = fps;
+    state.frameCount = 0;
+    state.fpsTime = timestamp;
+  }
+
+  if (shouldProcess && video.readyState >= 2) {
+    // Capture video frame at low resolution
+    procCtx.drawImage(video, 0, 0, GRID_W, GRID_H);
+    const imageData = procCtx.getImageData(0, 0, GRID_W, GRID_H);
+
+    // Estimate depth
+    const { depth, edges } = estimateDepth(imageData);
+
+    // Update 3D mesh
+    updateMesh(depth, edges);
+
+    // Depth overlay
+    if (state.depthOverlay) drawDepthOverlay(depth);
+  }
+
+  // Update orbit camera & render
+  updateCamera();
+  resize3D();
+  renderer.render(scene, camera3d);
+
+  // Animate lights
+  const t = timestamp * 0.001;
+  pointLight1.position.x = Math.sin(t * 0.7) * 2;
+  pointLight1.position.y = Math.cos(t * 0.5) * 1.5;
+  pointLight2.position.x = Math.cos(t * 0.9) * 2;
+  pointLight2.position.y = Math.sin(t * 0.6) * 1.5;
+}
+
+// Render loop (even when not scanning, for orbit)
+function renderLoop(timestamp) {
+  requestAnimationFrame(renderLoop);
+  if (state.scanning) return; // scanning loop handles rendering
+  updateCamera();
+  resize3D();
+  renderer.render(scene, camera3d);
+}
+requestAnimationFrame(renderLoop);
+
+// ─── RESIZE ───────────────────────────────────────────────
+function resize3D() {
+  const panel = $('panel-3d');
+  const w = panel.clientWidth;
+  const h = panel.clientHeight;
+  if (renderer.domElement.width !== w || renderer.domElement.height !== h) {
+    renderer.setSize(w, h, false);
+    camera3d.aspect = w / h;
+    camera3d.updateProjectionMatrix();
+  }
+}
+window.addEventListener('resize', resize3D);
+resize3D();
+
+// Depth canvas size
+function resizeCamCanvas() {
+  canvasDepth.width  = canvasDepth.offsetWidth;
+  canvasDepth.height = canvasDepth.offsetHeight;
+}
+window.addEventListener('resize', resizeCamCanvas);
+resizeCamCanvas();
+
+// ─── CAMERA ACCESS ────────────────────────────────────────
+async function startCamera() {
+  try {
+    const constraints = {
+      video: {
+        facingMode: 'environment', // rear camera on mobile
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 }
+      }
+    };
+    // Fall back to any camera if environment not available
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    }
+    state.stream = stream;
+    video.srcObject = stream;
+    await new Promise(res => video.onloadedmetadata = res);
+    video.play();
+    return true;
+  } catch (err) {
+    showToast('CAMERA ACCESS DENIED');
+    console.error(err);
+    return false;
+  }
+}
+
+function stopCamera() {
+  if (state.stream) {
+    state.stream.getTracks().forEach(t => t.stop());
+    state.stream = null;
+  }
+  video.srcObject = null;
+}
+
+// ─── START / STOP ─────────────────────────────────────────
+$('btn-start').addEventListener('click', async () => {
+  if (state.scanning) return;
+
+  // Show loading
+  $('loading-bar').classList.add('show');
+  animateLoadingBar();
+  showToast('INITIALIZING CAMERA...');
+
+  const ok = await startCamera();
+  $('loading-bar').classList.remove('show');
+  $('loading-fill').style.width = '0%';
+
+  if (!ok) return;
+
+  state.scanning = true;
+  state.fpsTime  = performance.now();
+  state.frameCount = 0;
+
+  // UI update
+  $('btn-start').style.display = 'none';
+  $('btn-stop').style.display  = 'inline-block';
+  $('video').style.display     = 'block';
+  $('cam-placeholder').style.display = 'none';
+  $('reticle').classList.add('show');
+  $('status-dot').classList.add('active');
+  $('mode-val').textContent = 'SCAN';
+  $('panel-cam').classList.add('scanning');
+  $('panel-3d').classList.add('scanning');
+  $('model-placeholder').style.display = 'none';
+
+  // Start depth overlay resize
+  resizeCamCanvas();
+
+  // Start frame loop
+  state.animFrame = requestAnimationFrame(processFrame);
+  showToast('SCANNING ACTIVE — POINT AT OBJECT');
+});
+
+$('btn-stop').addEventListener('click', () => {
+  if (!state.scanning) return;
+  state.scanning = false;
+
+  if (state.animFrame) cancelAnimationFrame(state.animFrame);
+  stopCamera();
+
+  $('btn-start').style.display = 'inline-block';
+  $('btn-stop').style.display  = 'none';
+  $('video').style.display     = 'none';
+  $('cam-placeholder').style.display = 'flex';
+  $('reticle').classList.remove('show');
+  $('status-dot').classList.remove('active');
+  $('mode-val').textContent = 'IDLE';
+  $('fps-val').textContent  = '--';
+  $('panel-cam').classList.remove('scanning');
+  $('panel-3d').classList.remove('scanning');
+  $('canvas-depth').classList.remove('show');
+  $('depth-label').style.display = 'none';
+  showToast('SCAN STOPPED');
+});
+
+// ─── WIREFRAME TOGGLE ─────────────────────────────────────
+$('btn-wire').addEventListener('click', () => {
+  state.wireframe = !state.wireframe;
+  if (meshMaterial) meshMaterial.wireframe = state.wireframe;
+  $('btn-wire').classList.toggle('active', state.wireframe);
+  showToast(state.wireframe ? 'WIREFRAME ON' : 'WIREFRAME OFF');
+});
+
+// ─── DEPTH OVERLAY TOGGLE ─────────────────────────────────
+$('btn-depth-ov').addEventListener('click', () => {
+  state.depthOverlay = !state.depthOverlay;
+  canvasDepth.classList.toggle('show', state.depthOverlay);
+  $('depth-label').style.display = state.depthOverlay ? 'block' : 'none';
+  $('btn-depth-ov').classList.toggle('active', state.depthOverlay);
+  showToast(state.depthOverlay ? 'DEPTH OVERLAY ON' : 'DEPTH OVERLAY OFF');
+});
+
+// ─── RESET VIEW ───────────────────────────────────────────
+$('btn-reset').addEventListener('click', () => {
+  orbitState.rotX = 0;
+  orbitState.rotY = 0;
+  orbitState.zoom = 2.5;
+  showToast('VIEW RESET');
+});
+
+// ─── SAVE OBJ ─────────────────────────────────────────────
+$('btn-save').addEventListener('click', () => {
+  if (!depthMesh) return;
+  exportOBJ(depthMesh);
+  showToast('OBJ FILE SAVED');
+});
+
+function exportOBJ(mesh) {
+  const pos = mesh.geometry.attributes.position.array;
+  const count = pos.length / 3;
+  let out = '# DEPTH·SCAN Export\n# Vertices: ' + count + '\n\n';
+
+  for (let i = 0; i < count; i++) {
+    out += `v ${pos[i*3].toFixed(4)} ${pos[i*3+1].toFixed(4)} ${pos[i*3+2].toFixed(4)}\n`;
+  }
+
+  const idx = mesh.geometry.index.array;
+  for (let i = 0; i < idx.length; i += 3) {
+    out += `f ${idx[i]+1} ${idx[i+1]+1} ${idx[i+2]+1}\n`;
+  }
+
+  const blob = new Blob([out], { type: 'text/plain' });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href     = url;
+  a.download = 'depth_scan_' + Date.now() + '.obj';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ─── LOADING BAR ANIMATION ────────────────────────────────
+function animateLoadingBar() {
+  let w = 0;
+  const fill = $('loading-fill');
+  const iv = setInterval(() => {
+    w = Math.min(90, w + Math.random() * 15);
+    fill.style.width = w + '%';
+    if (w >= 90) clearInterval(iv);
+  }, 150);
+}
+
+// ─── TOAST ────────────────────────────────────────────────
+let toastTimer;
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+// ─── WELCOME ──────────────────────────────────────────────
+setTimeout(() => showToast('DEPTH·SCAN READY — PRESS START'), 600);
+</script>
+</body>
+</html>
